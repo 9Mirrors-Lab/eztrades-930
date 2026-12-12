@@ -1,0 +1,152 @@
+//@version=6
+// MR_Crypto — Monday Range sweep-and-reclaim (instructor source A-RP4snJMa0). Standalone; see README.md.
+// Monday (UTC) builds the range. Tue–Thu: a sweep beyond Monday's high/low that closes back inside within
+// maxOut bars is the entry (on that close). Stop = sweep extreme. Target = opposite Monday extreme.
+// Breakeven once price trades through the Monday midpoint. First signal of the week only. Flat before the weekend.
+// Chart: BINANCE:BTCUSDT.P / BINANCE:ETHUSDT.P, 1h (or 15m).
+strategy("MR_Crypto", overlay = true, initial_capital = 50000, currency = currency.USD,
+    default_qty_type = strategy.fixed, default_qty_value = 1,
+    commission_type = strategy.commission.percent, commission_value = 0.05,
+    slippage = 2, process_orders_on_close = true, pyramiding = 0, margin_long = 0, margin_short = 0,
+    max_labels_count = 500)
+
+const string TZ = "UTC"
+
+// ───────────── Inputs ─────────────
+int    maxOut   = input.int(3, "Max closes beyond level (else breakout)", minval = 0, maxval = 48)
+string tpMode   = input.string("Opposite Monday extreme", "Target", options = ["Opposite Monday extreme", "Fixed R"])
+float  tpR      = input.float(3.0, "Fixed R target", minval = 0.5, step = 0.5)
+bool   beAtMid  = input.bool(true, "Breakeven at Monday midpoint")
+bool   firstOnly = input.bool(true, "First signal of the week only")
+bool   flatWknd = input.bool(true, "Flat before the weekend (Fri 24:00 UTC)")
+float  riskUsd  = input.float(500, "Risk per trade (USD)", minval = 1)
+string dirMode  = input.string("Both", "Direction", options = ["Both", "Long only", "Short only"])
+string trendMode = input.string("Off", "4h trend filter", options = ["Off", "With trend, skip neutral", "With trend, neutral allows both"])
+int    pivLen   = input.int(3, "4h pivot bars each side", minval = 1, maxval = 10)
+bool   showTable = input.bool(true, "R ledger table")
+
+// ───────────── 4h structure (confirmed pivots only) ─────────────
+// +1 = HH & HL, -1 = LH & LL, 0 = mixed. Taken from the last CLOSED 4h bar (expr[1] + lookahead_on).
+f_trend(int len) =>
+    var float ph1 = na, var float ph2 = na, var float pl1 = na, var float pl2 = na
+    float ph = ta.pivothigh(high, len, len)
+    float pl = ta.pivotlow(low, len, len)
+    if not na(ph)
+        ph2 := ph1, ph1 := ph
+    if not na(pl)
+        pl2 := pl1, pl1 := pl
+    int tr = not na(ph2) and not na(pl2) ? (ph1 > ph2 and pl1 > pl2 ? 1 : ph1 < ph2 and pl1 < pl2 ? -1 : 0) : 0
+    tr
+int trend4h = request.security(syminfo.tickerid, "240", f_trend(pivLen)[1], lookahead = barmerge.lookahead_on)
+bool longOkTrend  = trendMode == "Off" or trend4h == 1 or (trendMode == "With trend, neutral allows both" and trend4h == 0)
+bool shortOkTrend = trendMode == "Off" or trend4h == -1 or (trendMode == "With trend, neutral allows both" and trend4h == 0)
+
+// ───────────── Weekly Monday range ─────────────
+int dow = dayofweek(time, TZ)
+bool isMon = dow == dayofweek.monday
+bool inWin = dow == dayofweek.tuesday or dow == dayofweek.wednesday or dow == dayofweek.thursday
+
+var float monH = na, var float monL = na
+var bool  traded = false
+var float hiX = na, var int hiOut = 0, var bool hiDead = false
+var float loX = na, var int loOut = 0, var bool loDead = false
+if isMon and not isMon[1]
+    monH := high, monL := low
+    traded := false
+    hiX := na, hiOut := 0, hiDead := false
+    loX := na, loOut := 0, loDead := false
+else if isMon
+    monH := math.max(monH, high), monL := math.min(monL, low)
+float mid = (monH + monL) / 2
+
+// ───────────── Sweep / reclaim detection (Tue–Thu) ─────────────
+bool sigS = false, bool sigL = false
+if inWin and not na(monH)
+    if not hiDead and high > monH
+        hiX := na(hiX) ? high : math.max(hiX, high)
+    if not hiDead and not na(hiX)
+        if close > monH
+            hiOut += 1
+            if hiOut > maxOut
+                hiDead := true
+        else if close > monL
+            sigS := true
+    if not loDead and low < monL
+        loX := na(loX) ? low : math.min(loX, low)
+    if not loDead and not na(loX)
+        if close < monL
+            loOut += 1
+            if loOut > maxOut
+                loDead := true
+        else if close < monH
+            sigL := true
+
+// ───────────── Ledger (R) ─────────────
+var float tradeRisk = na, var int lastClosed = 0
+var float cumR = 0.0, var int nW = 0, var int nL = 0, var int nT = 0
+if strategy.closedtrades > lastClosed
+    for i = lastClosed to strategy.closedtrades - 1
+        float pnlPts = (strategy.closedtrades.exit_price(i) - strategy.closedtrades.entry_price(i)) * (strategy.closedtrades.size(i) > 0 ? 1 : -1)
+        cumR += na(tradeRisk) or tradeRisk == 0 ? 0.0 : pnlPts / tradeRisk
+        nT += 1
+        if strategy.closedtrades.profit(i) > 0
+            nW += 1
+        else
+            nL += 1
+    lastClosed := strategy.closedtrades
+
+// ───────────── Orders ─────────────
+var float curStop = na, var float curTgt = na, var float entryPx = na, var bool beDone = false
+bool flat = strategy.position_size == 0
+bool canTrade = flat and (not firstOnly or not traded)
+bool enteredS = false, bool enteredL = false
+
+f_tag(string d, float risk, float tgt) =>
+    str.format("{0}|d{1}|o{2}|rr{3}|rp{4}|w{5}|t{6}", d, dow, d == "S" ? hiOut : loOut,
+         str.tostring(math.abs(tgt - close) / risk, "#.##"), str.tostring(100 * risk / close, "#.###"),
+         str.tostring(100 * (monH - monL) / close, "#.##"), trend4h)
+
+if canTrade and sigS and not sigL and dirMode != "Long only" and shortOkTrend
+    float stp = hiX
+    float risk = stp - close
+    float tgt = tpMode == "Fixed R" ? close - tpR * risk : monL
+    if risk > 0 and tgt < close
+        float q = riskUsd / risk
+        strategy.entry("S", strategy.short, qty = q, comment = f_tag("S", risk, tgt))
+        tradeRisk := risk, curStop := stp, curTgt := tgt, entryPx := close, beDone := false, traded := true, enteredS := true
+        label.new(bar_index, high, "MR S", style = label.style_label_down, color = color.new(color.red, 20), textcolor = color.white, size = size.tiny)
+else if canTrade and sigL and not sigS and dirMode != "Short only" and longOkTrend
+    float stp = loX
+    float risk = close - stp
+    float tgt = tpMode == "Fixed R" ? close + tpR * risk : monH
+    if risk > 0 and tgt > close
+        float q = riskUsd / risk
+        strategy.entry("L", strategy.long, qty = q, comment = f_tag("L", risk, tgt))
+        tradeRisk := risk, curStop := stp, curTgt := tgt, entryPx := close, beDone := false, traded := true, enteredL := true
+        label.new(bar_index, low, "MR L", style = label.style_label_up, color = color.new(color.green, 20), textcolor = color.white, size = size.tiny)
+
+// Breakeven at the Monday midpoint (checked on closed bars; applies from the next bar).
+if strategy.position_size < 0 and beAtMid and not beDone and low <= mid and mid < entryPx
+    curStop := entryPx, beDone := true
+if strategy.position_size > 0 and beAtMid and not beDone and high >= mid and mid > entryPx
+    curStop := entryPx, beDone := true
+if strategy.position_size < 0 or enteredS
+    strategy.exit("Sx", "S", stop = curStop, limit = curTgt, comment_loss = beDone ? "be" : "stop", comment_profit = "tp")
+if strategy.position_size > 0 or enteredL
+    strategy.exit("Lx", "L", stop = curStop, limit = curTgt, comment_loss = beDone ? "be" : "stop", comment_profit = "tp")
+
+if flatWknd and strategy.position_size != 0 and (dayofweek(time_close, TZ) == dayofweek.saturday or dow == dayofweek.saturday or dow == dayofweek.sunday)
+    strategy.close_all(comment = "weekend")
+
+plot(monH, "Mon high", color = color.new(color.orange, 0), style = plot.style_stepline)
+plot(monL, "Mon low", color = color.new(color.orange, 0), style = plot.style_stepline)
+plot(mid, "Mon mid", color = color.new(color.gray, 40), style = plot.style_stepline)
+
+var table tb = table.new(position.top_right, 2, 6, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTable and barstate.islast
+    table.cell(tb, 0, 0, "Trades", text_color = color.white), table.cell(tb, 1, 0, str.tostring(nT), text_color = color.white)
+    table.cell(tb, 0, 1, "Wins", text_color = color.white), table.cell(tb, 1, 1, str.tostring(nW), text_color = color.white)
+    table.cell(tb, 0, 2, "Losses/BE", text_color = color.white), table.cell(tb, 1, 2, str.tostring(nL), text_color = color.white)
+    table.cell(tb, 0, 3, "Win rate", text_color = color.white), table.cell(tb, 1, 3, nT > 0 ? str.tostring(100.0 * nW / nT, "#.#") + "%" : "-", text_color = color.white)
+    table.cell(tb, 0, 4, "Sum R", text_color = color.white), table.cell(tb, 1, 4, str.tostring(cumR, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 5, "Exp R/trade", text_color = color.white), table.cell(tb, 1, 5, nT > 0 ? str.tostring(cumR / nT, "#.###") : "-", text_color = color.white)

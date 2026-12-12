@@ -1,0 +1,300 @@
+//@version=6
+// DTE_Crypto — instructor's DTE model on ETH/BTC perps (standalone; rules in README.md, round R0).
+// D: leg extreme reaches an unmitigated 15m/1h/4h FVG frozen at 09:25 ET + no opposing 1h/4h containment.
+// T: >=3 untapped 5m pivots between 0.2R and 2R toward the target (LRL). Protected stop: no untapped pivot
+//    within 0.5R beyond the stop, and the leg swept the prior 30-bar extreme.
+// E: 5m V-shape inversion (<=6 bars) of an opposite FVG, body >= 50%. Entry on close, 09:35–11:00 ET.
+// Stop tight (iFVG/candle) or swing; 1R target; breakeven at first structure if 0.5–1R away; flat 12:00 ET.
+strategy("DTE_Crypto", overlay = true, initial_capital = 50000, currency = currency.USD,
+    default_qty_type = strategy.fixed, default_qty_value = 1,
+    commission_type = strategy.commission.percent, commission_value = 0.05,
+    slippage = 2, process_orders_on_close = true, pyramiding = 0, margin_long = 0, margin_short = 0,
+    max_labels_count = 500, max_bars_back = 600)
+
+const string TZ = "America/New_York"
+
+// ───────────── Inputs ─────────────
+string partner   = input.symbol("BINANCE:BTCUSDT.P", "SMT partner (BTC for ETH, ETH for BTC)")
+int    winStart  = input.int(935, "First entry (HHMM bar close, ET)")
+int    winEnd    = input.int(1100, "Last entry (HHMM bar close, ET)")
+int    flatAt    = input.int(1200, "Flat at (HHMM, ET)")
+int    vMax      = input.int(6, "V-shape max bars")
+float  dispBody  = input.float(0.5, "Inversion candle body/range", minval = 0, maxval = 1, step = 0.05)
+string stopMode  = input.string("Tight (iFVG / candle)", "Stop", options = ["Tight (iFVG / candle)", "Swing (leg extreme)"])
+float  bufPct    = input.float(0.02, "Stop buffer (% of price)", step = 0.01)
+float  minRiskPct = input.float(0.10, "Min stop (% of price)", step = 0.05)
+float  maxRiskPct = input.float(2.0, "Max stop (% of price)", step = 0.1)
+float  rr        = input.float(1.0, "Target (R)", step = 0.25)
+bool   useBE     = input.bool(true, "Breakeven at first structure (0.5–1R)")
+bool   needDeliv = input.bool(true, "D: require HTF delivery + permission")
+bool   needLRL   = input.bool(true, "T: require LRL")
+int    lrlMin    = input.int(3, "LRL min untapped pivots")
+bool   needProt  = input.bool(true, "Require protected stop + sweep")
+string smtMode   = input.string("Tag only", "SMT", options = ["Tag only", "Required"])
+int    pivK      = input.int(2, "Pivot bars each side")
+int    pivAge    = input.int(96, "Pivot lookback (bars)")
+int    sweepLb   = input.int(30, "Sweep lookback (bars)")
+float  riskUsd   = input.float(500, "Risk per trade (USD)")
+bool   showTable = input.bool(true, "R ledger table")
+
+int hm = hour(time, TZ) * 100 + minute(time, TZ)
+int hmClose = hour(time_close, TZ) * 100 + minute(time_close, TZ)
+
+// ───────────── HTF FVGs: nearest unmitigated, from the last closed HTF bar ─────────────
+f_unmit() =>
+    var array<float> rb = array.new<float>(), var array<float> rt = array.new<float>()
+    var array<float> bt = array.new<float>(), var array<float> bb = array.new<float>()
+    if rb.size() > 0
+        for i = rb.size() - 1 to 0
+            if high >= rb.get(i)
+                rb.remove(i), rt.remove(i)
+    if bt.size() > 0
+        for i = bt.size() - 1 to 0
+            if low <= bt.get(i)
+                bt.remove(i), bb.remove(i)
+    if high < low[2]
+        rb.push(high), rt.push(low[2])
+    if low > high[2]
+        bt.push(low), bb.push(high[2])
+    while rb.size() > 40
+        rb.shift(), rt.shift()
+    while bt.size() > 40
+        bt.shift(), bb.shift()
+    float nrb = na, float nrt = na, float nbt = na, float nbb = na
+    if rb.size() > 0
+        for i = 0 to rb.size() - 1
+            if na(nrb) or rb.get(i) < nrb
+                nrb := rb.get(i), nrt := rt.get(i)
+    if bt.size() > 0
+        for i = 0 to bt.size() - 1
+            if na(nbt) or bt.get(i) > nbt
+                nbt := bt.get(i), nbb := bb.get(i)
+    [nrb[1], nrt[1], nbt[1], nbb[1]]
+
+// Containment: latest un-inverted FVG of each side; inside = last closed HTF close within it.
+f_contain() =>
+    var float bTop = na, var float bBot = na, var float rTop = na, var float rBot = na
+    if low > high[2]
+        bTop := low, bBot := high[2]
+    if high < low[2]
+        rTop := low[2], rBot := high
+    if not na(bBot) and close < bBot
+        bTop := na, bBot := na
+    if not na(rTop) and close > rTop
+        rTop := na, rBot := na
+    bool inBull = not na(bBot) and close >= bBot and close <= bTop
+    bool inBear = not na(rTop) and close >= rBot and close <= rTop
+    [inBull[1], inBear[1]]
+
+[rb15, rt15, bt15, bb15] = request.security(syminfo.tickerid, "15", f_unmit(), lookahead = barmerge.lookahead_on)
+[rb60, rt60, bt60, bb60] = request.security(syminfo.tickerid, "60", f_unmit(), lookahead = barmerge.lookahead_on)
+[rb240, rt240, bt240, bb240] = request.security(syminfo.tickerid, "240", f_unmit(), lookahead = barmerge.lookahead_on)
+[inBull1h, inBear1h] = request.security(syminfo.tickerid, "60", f_contain(), lookahead = barmerge.lookahead_on)
+[inBull4h, inBear4h] = request.security(syminfo.tickerid, "240", f_contain(), lookahead = barmerge.lookahead_on)
+
+var float zrb15 = na, var float zbt15 = na, var float zrb60 = na, var float zbt60 = na, var float zrb240 = na, var float zbt240 = na
+if hm == 925
+    zrb15 := rb15, zbt15 := bt15, zrb60 := rb60, zbt60 := bt60, zrb240 := rb240, zbt240 := bt240
+
+f_deliv(bool isShort, float x) =>
+    string out = ""
+    if isShort
+        out += not na(zrb15) and x >= zrb15 ? "q" : ""
+        out += not na(zrb60) and x >= zrb60 ? "h" : ""
+        out += not na(zrb240) and x >= zrb240 ? "f" : ""
+    else
+        out += not na(zbt15) and x <= zbt15 ? "q" : ""
+        out += not na(zbt60) and x <= zbt60 ? "h" : ""
+        out += not na(zbt240) and x <= zbt240 ? "f" : ""
+    out
+
+// ───────────── 5m pivots (untapped pool) ─────────────
+var array<float> phP = array.new<float>(), var array<int> phB = array.new<int>()
+var array<float> plP = array.new<float>(), var array<int> plB = array.new<int>()
+if phP.size() > 0
+    for i = phP.size() - 1 to 0
+        if high > phP.get(i) or bar_index - phB.get(i) > pivAge
+            phP.remove(i), phB.remove(i)
+if plP.size() > 0
+    for i = plP.size() - 1 to 0
+        if low < plP.get(i) or bar_index - plB.get(i) > pivAge
+            plP.remove(i), plB.remove(i)
+float ph = ta.pivothigh(high, pivK, pivK)
+float pl = ta.pivotlow(low, pivK, pivK)
+float hiSince = ta.highest(high, pivK)
+float loSince = ta.lowest(low, pivK)
+if not na(ph) and hiSince <= ph
+    phP.push(ph), phB.push(bar_index - pivK)
+if not na(pl) and loSince >= pl
+    plP.push(pl), plB.push(bar_index - pivK)
+
+f_countBetween(array<float> a, float lo, float hi) =>
+    int n = 0
+    if a.size() > 0
+        for i = 0 to a.size() - 1
+            float v = a.get(i)
+            if v >= lo and v <= hi
+                n += 1
+    n
+f_nearestBelow(array<float> a, float x) =>
+    float best = na
+    if a.size() > 0
+        for i = 0 to a.size() - 1
+            float v = a.get(i)
+            if v < x and (na(best) or v > best)
+                best := v
+    best
+f_nearestAbove(array<float> a, float x) =>
+    float best = na
+    if a.size() > 0
+        for i = 0 to a.size() - 1
+            float v = a.get(i)
+            if v > x and (na(best) or v < best)
+                best := v
+    best
+
+// ───────────── E: 5m V-shape inversion ─────────────
+bool sTrig = false, float sX = na, float sFvgTop = na, int sK = na
+bool lTrig = false, float lX = na, float lFvgBot = na, int lK = na
+float rng = high - low
+bool bodyOkS = rng > 0 and (open - close) / rng >= dispBody
+bool bodyOkL = rng > 0 and (close - open) / rng >= dispBody
+for k = vMax to 1
+    if not sTrig and bodyOkS and low[k] > high[k + 2] and close < high[k + 2]
+        float bot = high[k + 2]
+        bool first = true
+        if k > 1
+            for j = 1 to k - 1
+                if close[j] < bot
+                    first := false
+        if first
+            float x = high
+            for j = 1 to k + 2
+                x := math.max(x, high[j])
+            sTrig := true, sX := x, sFvgTop := low[k], sK := k
+    if not lTrig and bodyOkL and high[k] < low[k + 2] and close > low[k + 2]
+        float top = low[k + 2]
+        bool first = true
+        if k > 1
+            for j = 1 to k - 1
+                if close[j] > top
+                    first := false
+        if first
+            float x = low
+            for j = 1 to k + 2
+                x := math.min(x, low[j])
+            lTrig := true, lX := x, lFvgBot := high[k], lK := k
+
+// Sweep: leg extreme beyond the prior sweepLb-bar extreme (bars before the leg).
+f_priorHigh(int k) =>
+    float p = high[k + 3]
+    for j = k + 4 to k + 2 + sweepLb
+        p := math.max(p, high[j])
+    p
+f_priorLow(int k) =>
+    float p = low[k + 3]
+    for j = k + 4 to k + 2 + sweepLb
+        p := math.min(p, low[j])
+    p
+
+// SMT: over the last vMax+2 bars, did each symbol take its prior 30-bar extreme?
+int legW = vMax + 2
+bool tookH = ta.highest(high, legW) > ta.highest(high, sweepLb)[legW]
+bool tookL = ta.lowest(low, legW) < ta.lowest(low, sweepLb)[legW]
+[pTookH, pTookL] = request.security(partner, timeframe.period, [ta.highest(high, legW) > ta.highest(high, sweepLb)[legW], ta.lowest(low, legW) < ta.lowest(low, sweepLb)[legW]])
+bool smtS = tookH != pTookH
+bool smtL = tookL != pTookL
+
+// ───────────── Daily state & ledger ─────────────
+bool newDay = ta.change(dayofmonth(time, TZ)) != 0
+var bool tradedToday = false
+if newDay
+    tradedToday := false
+bool weekday = dayofweek(time, TZ) != dayofweek.saturday and dayofweek(time, TZ) != dayofweek.sunday
+bool inWindow = weekday and hmClose >= winStart and hmClose <= winEnd
+
+var float tradeRisk = na, var int lastClosed = 0
+var float cumR = 0.0, var int nW = 0, var int nL = 0, var int nT = 0
+if strategy.closedtrades > lastClosed
+    for i = lastClosed to strategy.closedtrades - 1
+        cumR += strategy.closedtrades.profit(i) / riskUsd
+        nT += 1
+        if strategy.closedtrades.profit(i) > 0
+            nW += 1
+        else
+            nL += 1
+    lastClosed := strategy.closedtrades
+
+// ───────────── Candidate evaluation ─────────────
+float buf = close * bufPct / 100
+var float curStop = na, var float curTgt = na, var float entryPx = na, var float beLvl = na, var bool beDone = false
+bool flat = strategy.position_size == 0
+bool enteredS = false, bool enteredL = false
+
+f_tag(string d, int k, float risk, string dv, int lrl, bool smt, float be, string why) =>
+    str.format("{0}|k{1}|rp{2}|v{3}|n{4}|s{5}|b{6}|x{7}", d, k, str.tostring(100 * risk / close, "#.###"),
+         dv == "" ? "-" : dv, lrl, smt ? 1 : 0, na(be) ? "-" : str.tostring(be, "#.##"), why)
+
+if inWindow and flat and not tradedToday
+    if sTrig and not lTrig
+        float stp = stopMode == "Swing (leg extreme)" ? sX + buf : math.max(high, sFvgTop) + buf
+        float risk = stp - close
+        string dv = f_deliv(true, sX)
+        bool permit = not (inBull1h or inBull4h)
+        int lrl = f_countBetween(plP, close - 2 * risk, close - 0.2 * risk)
+        bool swept = sX > f_priorHigh(sK)
+        bool unprot = f_countBetween(phP, stp, stp + 0.5 * risk) > 0
+        float nb = f_nearestBelow(plP, close)
+        float be = not na(nb) and close - nb >= 0.5 * risk and close - nb < rr * risk ? nb : na
+        bool ok = risk >= close * minRiskPct / 100 and risk <= close * maxRiskPct / 100
+             and (not needDeliv or (dv != "" and permit))
+             and (not needLRL or lrl >= lrlMin)
+             and (not needProt or (swept and not unprot))
+             and (smtMode == "Tag only" or smtS)
+        if ok
+            strategy.entry("S", strategy.short, qty = riskUsd / risk, comment = f_tag("S", sK, risk, dv, lrl, smtS, na(be) ? na : (close - be) / risk, stopMode == "Swing (leg extreme)" ? "w" : "t"))
+            tradeRisk := risk, curStop := stp, curTgt := close - rr * risk, entryPx := close, beLvl := be, beDone := false
+            tradedToday := true, enteredS := true
+            label.new(bar_index, high, "DTE S", style = label.style_label_down, color = color.new(color.red, 20), textcolor = color.white, size = size.tiny)
+    else if lTrig and not sTrig
+        float stp = stopMode == "Swing (leg extreme)" ? lX - buf : math.min(low, lFvgBot) - buf
+        float risk = close - stp
+        string dv = f_deliv(false, lX)
+        bool permit = not (inBear1h or inBear4h)
+        int lrl = f_countBetween(phP, close + 0.2 * risk, close + 2 * risk)
+        bool swept = lX < f_priorLow(lK)
+        bool unprot = f_countBetween(plP, stp - 0.5 * risk, stp) > 0
+        float na_ = f_nearestAbove(phP, close)
+        float be = not na(na_) and na_ - close >= 0.5 * risk and na_ - close < rr * risk ? na_ : na
+        bool ok = risk >= close * minRiskPct / 100 and risk <= close * maxRiskPct / 100
+             and (not needDeliv or (dv != "" and permit))
+             and (not needLRL or lrl >= lrlMin)
+             and (not needProt or (swept and not unprot))
+             and (smtMode == "Tag only" or smtL)
+        if ok
+            strategy.entry("L", strategy.long, qty = riskUsd / risk, comment = f_tag("L", lK, risk, dv, lrl, smtL, na(be) ? na : (be - close) / risk, stopMode == "Swing (leg extreme)" ? "w" : "t"))
+            tradeRisk := risk, curStop := stp, curTgt := close + rr * risk, entryPx := close, beLvl := be, beDone := false
+            tradedToday := true, enteredL := true
+            label.new(bar_index, low, "DTE L", style = label.style_label_up, color = color.new(color.green, 20), textcolor = color.white, size = size.tiny)
+
+// Breakeven once price trades through the first-structure level (applies from the next bar).
+if useBE and not beDone and not na(beLvl)
+    if strategy.position_size < 0 and not enteredS and low <= beLvl
+        curStop := entryPx, beDone := true
+    if strategy.position_size > 0 and not enteredL and high >= beLvl
+        curStop := entryPx, beDone := true
+if strategy.position_size < 0 or enteredS
+    strategy.exit("Sx", "S", stop = curStop, limit = curTgt, comment_loss = beDone ? "be" : "stop", comment_profit = "tp")
+if strategy.position_size > 0 or enteredL
+    strategy.exit("Lx", "L", stop = curStop, limit = curTgt, comment_loss = beDone ? "be" : "stop", comment_profit = "tp")
+if strategy.position_size != 0 and hmClose >= flatAt and hm < flatAt + 100
+    strategy.close_all(comment = "time")
+
+var table tb = table.new(position.top_right, 2, 6, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTable and barstate.islast
+    table.cell(tb, 0, 0, "Trades", text_color = color.white), table.cell(tb, 1, 0, str.tostring(nT), text_color = color.white)
+    table.cell(tb, 0, 1, "Wins", text_color = color.white), table.cell(tb, 1, 1, str.tostring(nW), text_color = color.white)
+    table.cell(tb, 0, 2, "Losses/BE", text_color = color.white), table.cell(tb, 1, 2, str.tostring(nL), text_color = color.white)
+    table.cell(tb, 0, 3, "Win rate", text_color = color.white), table.cell(tb, 1, 3, nT > 0 ? str.tostring(100.0 * nW / nT, "#.#") + "%" : "-", text_color = color.white)
+    table.cell(tb, 0, 4, "Sum R (net)", text_color = color.white), table.cell(tb, 1, 4, str.tostring(cumR, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 5, "Exp R/trade", text_color = color.white), table.cell(tb, 1, 5, nT > 0 ? str.tostring(cumR / nT, "#.###") : "-", text_color = color.white)

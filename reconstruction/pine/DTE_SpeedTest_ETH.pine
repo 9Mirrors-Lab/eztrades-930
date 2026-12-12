@@ -1,0 +1,655 @@
+//@version=6
+// DTE_SpeedTest_ETH — speed check: full DTE_Detectors_ETH stack + one marker trade/day (09:35→09:40 ET) so the Deep Backtesting report shows the computed date range.
+// Spec: dte-rules.yaml v1.0 + 02-DTE-PAPER-PLAYBOOK.md §1–§3, ETH re-mapping per 04-TRADINGVIEW-BACKTEST-PLAN-ETHUSDT.md §1.
+// Chart: BINANCE:ETHUSDT.P, 5m, America/New_York. Validator: BINANCE:BTCUSDT.P.
+// Non-repaint: every HTF value is request.security(expr[1], lookahead_on) = last CONFIRMED HTF bar only.
+strategy("DTE_SpeedTest_ETH", overlay = true, initial_capital = 50000, default_qty_type = strategy.fixed, default_qty_value = 1, process_orders_on_close = true, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500, max_bars_back = 500)
+
+const string TZ = "America/New_York"
+
+// ───────────── Inputs (frozen defaults from dte-rules.yaml; ETH re-maps marked) ─────────────
+string G_SYM = "Symbols"
+string btcSym = input.symbol("BINANCE:BTCUSDT.P", "BTC validator", group = G_SYM)
+
+string G_FVG = "FVG (§1.1)"
+float htfMinAtr  = input.float(0.10, "HTF FVG min size (× ATR14 of its TF)", minval = 0, step = 0.05, group = G_FVG)
+float trigMinMr  = input.float(0.25, "Trigger FVG min (× median range 20)", minval = 0, step = 0.05, group = G_FVG)
+float trigMinPct = input.float(0.005, "Trigger FVG floor (% of price)", minval = 0, step = 0.001, group = G_FVG, tooltip = "ETH re-map of the NQ 1.0 pt floor (1 pt ≈ 0.005% of NQ).")
+int   maxPerTf   = input.int(12, "Max tracked FVGs per TF", minval = 4, maxval = 40, group = G_FVG)
+bool  drawHtf    = input.bool(true, "Draw ETH HTF FVG boxes", group = G_FVG)
+
+string G_LIQ = "Liquidity (§1.2–§1.4)"
+int   pivK       = input.int(2, "Pivot k (chart TF)", minval = 1, maxval = 3, group = G_LIQ, tooltip = "Pivots run on the chart TF (5m). The YAML allows 30s/1m/5m for LRL.")
+float eqPct      = input.float(0.015, "EQ tol floor (% of price)", minval = 0, step = 0.001, group = G_LIQ, tooltip = "ETH re-map of the NQ 3 pt floor.")
+float eqAtr      = input.float(0.10, "EQ tol (× ATR5)", minval = 0, step = 0.01, group = G_LIQ)
+float perfPct    = input.float(0.0075, "Perfect EQ floor (% of price)", minval = 0, step = 0.001, group = G_LIQ, tooltip = "ETH re-map of the NQ 1.5 pt floor.")
+float perfAtr    = input.float(0.05, "Perfect EQ (× ATR5)", minval = 0, step = 0.01, group = G_LIQ)
+float clusterAtr = input.float(1.0, "LRL cluster tol (× ATR5)", minval = 0.1, step = 0.1, group = G_LIQ)
+int   lrlAge     = input.int(120, "LRL max age (min)", minval = 10, group = G_LIQ)
+int   lrlMin     = input.int(3, "LRL min touches", minval = 3, group = G_LIQ)
+int   eqAgeH     = input.int(24, "EQ/pivot draw max age (h)", minval = 1, group = G_LIQ, tooltip = "OP: how far back untapped pivots count as DOL draws.")
+float dolRadius  = input.float(2.0, "DOL FVG scan radius (× ATR5)", minval = 0.5, step = 0.5, group = G_LIQ)
+
+string G_SES = "Session levels (§1.3)"
+string pdMode    = input.string("UTC day", "Prior-day H/L", options = ["UTC day", "NY day", "NY RTH 09:30-16:00"], group = G_SES)
+string newsDates = input.text_area("", "Red-folder dates (yyyy-MM-dd, one per line)", group = G_SES)
+int    newsHour  = input.int(8, "Release hour (ET)", minval = 0, maxval = 23, inline = "rel", group = G_SES)
+int    newsMin   = input.int(30, "min", minval = 0, maxval = 59, inline = "rel", group = G_SES)
+
+string G_SR = "Sweep / trigger (§1.2, §1.6, §1.8)"
+int   sweepBars = input.int(3, "Sweep: close back within N bars", minval = 1, group = G_SR)
+float unprotR   = input.float(0.5, "Unprotected-flag window (× R)", minval = 0, step = 0.1, group = G_SR)
+int   vMax      = input.int(6, "V-shape max bars", minval = 1, group = G_SR)
+int   vTight    = input.int(3, "V-tight bars", minval = 1, group = G_SR)
+int   autoSkip  = input.int(10, "Auto-skip bars", minval = 2, group = G_SR)
+float dispBody  = input.float(0.60, "Displacement body/range", minval = 0, maxval = 1, step = 0.05, group = G_SR)
+float dispRange = input.float(1.2, "Displacement range × median20", minval = 0, step = 0.1, group = G_SR)
+int   btcLegBars = input.int(6, "BTC leg lookback (bars)", minval = 2, group = G_SR, tooltip = "Provisional: BTC manipulation extreme = lowest low / highest high of the last N bars.")
+
+string G_OUT = "Output"
+bool showLevels = input.bool(true, "Session level lines", group = G_OUT)
+bool showSweeps = input.bool(true, "Sweep / run labels", group = G_OUT)
+bool showPivSweeps = input.bool(false, "…include pivot sweeps", group = G_OUT)
+bool showTrig   = input.bool(true, "iFVG trigger labels", group = G_OUT)
+bool showSmt    = input.bool(true, "SMT labels", group = G_OUT)
+bool showTable  = input.bool(true, "State table", group = G_OUT)
+bool logEvents  = input.bool(false, "log.info events (Pine Logs)", group = G_OUT)
+
+// ───────────── Types ─────────────
+type Fvg
+    int   rank          // 0=5m 1=15m 2=30m 3=1h 4=2h 5=4h 6=D
+    int   dir           // 1 bull, -1 bear
+    float top
+    float bot
+    int   t
+    bool  mitigated = false
+    int   tapBar = -1
+    box   bx
+
+type Level
+    string name         // ASIA LDN CR PD DATA W930 PH PL
+    bool   isHigh
+    float  price
+    int    t
+    bool   taken = false
+    int    takenT = 0
+    int    state = 0    // 0 open, 1 pending, 2 SWEEP, 3 RUN
+    int    pend = 0
+    float  ext
+    bool   prot = false
+    line   ln
+
+type Trig
+    int   dir
+    float top
+    float bot
+    int   bi
+
+type Rng
+    float hi
+    float lo
+    int   hiT
+    int   loT
+    bool  live = false
+
+// ───────────── Helpers ─────────────
+nyMin(int t) => hour(t, TZ) * 60 + minute(t, TZ)
+
+tfName(int rank) =>
+    switch rank
+        0 => "5m"
+        1 => "15m"
+        2 => "30m"
+        3 => "1h"
+        4 => "2h"
+        5 => "4h"
+        => "D"
+
+isSession(string name) => name != "PH" and name != "PL"
+
+levelPts(string name) =>
+    switch name
+        "W930" => 1
+        "PH"   => 0
+        "PL"   => 0
+        => 2
+
+levelColor(string name) =>
+    switch name
+        "ASIA" => color.new(color.purple, 20)
+        "LDN"  => color.new(color.teal, 20)
+        "CR"   => color.new(color.orange, 20)
+        "PD"   => color.new(color.gray, 10)
+        "DATA" => color.new(color.red, 20)
+        => color.new(color.silver, 30)
+
+// Confirmed-HTF FVG feed. Evaluated in the HTF context; [1] + lookahead_on = last closed HTF bar.
+htfData(float frac) =>
+    float a = ta.atr(14)
+    bool bull = low > high[2] and low - high[2] >= frac * a
+    bool bear = high < low[2] and low[2] - high >= frac * a
+    float top = bull ? low : bear ? low[2] : na
+    float bot = bull ? high[2] : bear ? high : na
+    [bull[1], bear[1], top[1], bot[1], close[1], time[1], a[1]]
+
+// ───────────── State ─────────────
+var array<Fvg>   ethF  = array.new<Fvg>()
+var array<Fvg>   btcF  = array.new<Fvg>()
+var array<Level> lv    = array.new<Level>()
+var array<Trig>  trigs = array.new<Trig>()
+var array<float> btcPLs = array.new<float>()
+var array<float> btcPHs = array.new<float>()
+
+// HTF FVG intake: inversion on own-TF body close (§1.1), then new zones, capped per TF.
+processHtf(array<Fvg> arr, int rank, bool bull, bool bear, float top, float bot, float c, int t, bool draw) =>
+    bool nb = ta.change(t) != 0
+    if nb
+        if arr.size() > 0
+            for i = arr.size() - 1 to 0
+                Fvg f = arr.get(i)
+                if f.rank == rank and ((f.dir == 1 and c < f.bot) or (f.dir == -1 and c > f.top))
+                    if not na(f.bx)
+                        f.bx.set_right(time)
+                        f.bx.set_extend(extend.none)
+                        f.bx.set_bgcolor(color.new(color.gray, 92))
+                    arr.remove(i)
+        if bull or bear
+            Fvg f = Fvg.new(rank, bull ? 1 : -1, top, bot, t)
+            if draw
+                color col = bull ? color.new(color.green, 85) : color.new(color.red, 85)
+                f.bx := box.new(t, top, time, bot, xloc = xloc.bar_time, extend = extend.right, bgcolor = col, border_color = color.new(col, 50), text = tfName(rank) + (bull ? " bull" : " bear"), text_size = size.tiny, text_halign = text.align_right, text_color = color.new(color.gray, 20))
+            arr.push(f)
+            int n = 0
+            int oldest = -1
+            for [i, g] in arr
+                if g.rank == rank
+                    n += 1
+                    if oldest == -1
+                        oldest := i
+            if n > maxPerTf
+                Fvg o = arr.get(oldest)
+                if not na(o.bx)
+                    o.bx.delete()
+                arr.remove(oldest)
+    nb
+
+// Session / pivot levels. Re-adding a session name retires the previous one.
+addLevel(string name, bool isHigh, float p, int t) =>
+    if isSession(name) and lv.size() > 0
+        for i = lv.size() - 1 to 0
+            Level o = lv.get(i)
+            if o.name == name and o.isHigh == isHigh
+                if not na(o.ln)
+                    o.ln.set_x2(time)
+                    o.ln.set_extend(extend.none)
+                lv.remove(i)
+    Level L = Level.new(name, isHigh, p, t)
+    if showLevels and isSession(name)
+        L.ln := line.new(t, p, time, p, xloc = xloc.bar_time, extend = extend.right, color = levelColor(name), style = name == "PD" ? line.style_solid : line.style_dashed, width = 1)
+    lv.push(L)
+    L
+
+method upd(Rng r, bool inS, bool start, string name) =>
+    bool begin = start or (inS and not r.live)
+    if r.live and (begin or not inS)
+        addLevel(name, true, r.hi, r.hiT)
+        addLevel(name, false, r.lo, r.loT)
+        r.live := false
+    if begin
+        r.hi := high
+        r.lo := low
+        r.hiT := time
+        r.loT := time
+        r.live := true
+    else if r.live
+        if high > r.hi
+            r.hi := high
+            r.hiT := time
+        if low < r.lo
+            r.lo := low
+            r.loT := time
+    r
+
+// ───────────── ATR5 (locked at the bar closing 09:25 ET) ─────────────
+float atrLive = ta.atr(14)
+var float atr5Lock = na
+int mNow = nyMin(time)
+if nyMin(time_close) == 9 * 60 + 25
+    atr5Lock := atrLive
+float A = na(atr5Lock) ? atrLive : atr5Lock
+float eqTol   = math.max(close * eqPct / 100, eqAtr * A)
+float perfTol = math.max(close * perfPct / 100, perfAtr * A)
+float clTol   = clusterAtr * A
+
+// ───────────── HTF FVGs: ETH 15m/30m/1h/4h/D, BTC 5m–4h ─────────────
+[e15b, e15r, e15t, e15d, e15c, e15tm, e15a] = request.security(syminfo.tickerid, "15",  htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[e30b, e30r, e30t, e30d, e30c, e30tm, e30a] = request.security(syminfo.tickerid, "30",  htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[e60b, e60r, e60t, e60d, e60c, e60tm, e60a] = request.security(syminfo.tickerid, "60",  htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[e4hb, e4hr, e4ht, e4hd, e4hc, e4htm, e4ha] = request.security(syminfo.tickerid, "240", htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[eDb,  eDr,  eDt,  eDd,  eDc,  eDtm,  eDa ] = request.security(syminfo.tickerid, "D",   htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+
+[b5b,  b5r,  b5t,  b5d,  b5c,  b5tm,  b5a ] = request.security(btcSym, "5",   htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[b15b, b15r, b15t, b15d, b15c, b15tm, b15a] = request.security(btcSym, "15",  htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[b30b, b30r, b30t, b30d, b30c, b30tm, b30a] = request.security(btcSym, "30",  htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[b60b, b60r, b60t, b60d, b60c, b60tm, b60a] = request.security(btcSym, "60",  htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[b2hb, b2hr, b2ht, b2hd, b2hc, b2htm, b2ha] = request.security(btcSym, "120", htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[b4hb, b4hr, b4ht, b4hd, b4hc, b4htm, b4ha] = request.security(btcSym, "240", htfData(htfMinAtr), lookahead = barmerge.lookahead_on)
+[btcH, btcL, btcC, btcAtr] = request.security(btcSym, timeframe.period, [high, low, close, ta.atr(14)])
+
+processHtf(ethF, 1, e15b, e15r, e15t, e15d, e15c, e15tm, drawHtf)
+processHtf(ethF, 2, e30b, e30r, e30t, e30d, e30c, e30tm, drawHtf)
+processHtf(ethF, 3, e60b, e60r, e60t, e60d, e60c, e60tm, drawHtf)
+processHtf(ethF, 5, e4hb, e4hr, e4ht, e4hd, e4hc, e4htm, drawHtf)
+processHtf(ethF, 6, eDb,  eDr,  eDt,  eDd,  eDc,  eDtm,  drawHtf)
+processHtf(btcF, 0, b5b,  b5r,  b5t,  b5d,  b5c,  b5tm,  false)
+processHtf(btcF, 1, b15b, b15r, b15t, b15d, b15c, b15tm, false)
+processHtf(btcF, 2, b30b, b30r, b30t, b30d, b30c, b30tm, false)
+processHtf(btcF, 3, b60b, b60r, b60t, b60d, b60c, b60tm, false)
+processHtf(btcF, 4, b2hb, b2hr, b2ht, b2hd, b2hc, b2htm, false)
+processHtf(btcF, 5, b4hb, b4hr, b4ht, b4hd, b4hc, b4htm, false)
+
+// Mitigation = later wick touches the proximal edge (§1.1). Taps feed the BTC validator.
+for f in ethF
+    if not f.mitigated and ((f.dir == 1 and low <= f.top) or (f.dir == -1 and high >= f.bot))
+        f.mitigated := true
+        if not na(f.bx)
+            f.bx.set_bgcolor(f.dir == 1 ? color.new(color.green, 93) : color.new(color.red, 93))
+for f in btcF
+    if btcL <= f.top and btcH >= f.bot
+        f.tapBar := bar_index
+    if not f.mitigated and ((f.dir == 1 and btcL <= f.top) or (f.dir == -1 and btcH >= f.bot))
+        f.mitigated := true
+
+// ───────────── Trigger FVGs on the chart TF + V-shape iFVG (§1.8) ─────────────
+float rng = high - low
+float mr20 = ta.median(rng, 20)
+float trigMin = math.max(close * trigMinPct / 100, trigMinMr * mr20)
+bool newBullTrig = low > high[2] and low - high[2] >= trigMin
+bool newBearTrig = high < low[2] and low[2] - high >= trigMin
+float bullTrigBot = newBullTrig ? high[2] : na
+float bearTrigTop = newBearTrig ? low[2] : na
+
+int ifvgDir = 0
+int ifvgV = na
+bool ifvgDisp = false
+if trigs.size() > 0
+    for i = trigs.size() - 1 to 0
+        Trig g = trigs.get(i)
+        int v = bar_index - g.bi
+        bool inv = g.dir == -1 ? close > g.top : close < g.bot
+        if inv
+            bool disp = rng > 0 and math.abs(close - open) / rng >= dispBody and rng >= dispRange * mr20
+            int d = -g.dir
+            if ifvgDir == 0 or v < ifvgV
+                ifvgDir := d
+                ifvgV := v
+                ifvgDisp := disp
+            trigs.remove(i)
+        else if v > autoSkip
+            trigs.remove(i)
+if newBullTrig
+    trigs.push(Trig.new(1, low, high[2], bar_index))
+if newBearTrig
+    trigs.push(Trig.new(-1, low[2], high, bar_index))
+if showTrig and ifvgDir != 0 and ifvgV <= autoSkip
+    string tag = ifvgV <= vTight ? "V-tight" : ifvgV <= vMax ? "V" : "slow"
+    label.new(bar_index, ifvgDir == 1 ? low : high, "iFVG" + (ifvgDir == 1 ? "▲ " : "▼ ") + tag + str.tostring(ifvgV) + (ifvgDisp ? " D✓" : " D✗"), style = ifvgDir == 1 ? label.style_label_up : label.style_label_down, size = size.tiny, color = color.new(ifvgDir == 1 ? color.lime : color.fuchsia, ifvgV <= vMax and ifvgDisp ? 10 : 60), textcolor = color.black)
+
+// ───────────── Session levels (§1.3, ETH re-map) ─────────────
+var Rng rAsia = Rng.new()
+var Rng rLdn  = Rng.new()
+var Rng rCr   = Rng.new()
+var Rng rPd   = Rng.new()
+bool newUtcDay = ta.change(dayofmonth(time, "UTC")) != 0
+bool newNyDay  = ta.change(dayofmonth(time, TZ)) != 0
+rAsia.upd(mNow >= 20 * 60, false, "ASIA")
+rLdn.upd(mNow >= 2 * 60 and mNow < 5 * 60, false, "LDN")
+rCr.upd(mNow >= 8 * 60 and mNow < 9 * 60, false, "CR")
+switch pdMode
+    "UTC day"  => rPd.upd(true, newUtcDay, "PD")
+    "NY day"   => rPd.upd(true, newNyDay, "PD")
+    => rPd.upd(mNow >= 9 * 60 + 30 and mNow < 16 * 60, false, "PD")
+
+string dStr = str.format_time(time, "yyyy-MM-dd", TZ)
+if str.length(newsDates) > 0 and str.contains(newsDates, dStr) and mNow == newsHour * 60 + newsMin
+    addLevel("DATA", true, high, time)
+    addLevel("DATA", false, low, time)
+if mNow == 9 * 60 + 30
+    addLevel("W930", true, high, time)
+    addLevel("W930", false, low, time)
+
+// ───────────── Pivots (§1.2) ─────────────
+var Level ethLastPL = na
+var Level ethLastPH = na
+float pH = ta.pivothigh(high, pivK, pivK)
+float pL = ta.pivotlow(low, pivK, pivK)
+if not na(pH)
+    ethLastPH := addLevel("PH", true, pH, time[pivK])
+if not na(pL)
+    ethLastPL := addLevel("PL", false, pL, time[pivK])
+
+// BTC pivots for SMT and the validator's stop-side check
+float bPH = ta.pivothigh(btcH, pivK, pivK)
+float bPL = ta.pivotlow(btcL, pivK, pivK)
+var float bLastPL = na
+var float bLastPH = na
+var bool bPLtaken = false
+var bool bPHtaken = false
+bool btcTookPL = not na(bLastPL) and not bPLtaken and btcL < bLastPL
+bool btcTookPH = not na(bLastPH) and not bPHtaken and btcH > bLastPH
+if btcTookPL
+    bPLtaken := true
+if btcTookPH
+    bPHtaken := true
+if btcPLs.size() > 0
+    for i = btcPLs.size() - 1 to 0
+        if btcL < btcPLs.get(i)
+            btcPLs.remove(i)
+if btcPHs.size() > 0
+    for i = btcPHs.size() - 1 to 0
+        if btcH > btcPHs.get(i)
+            btcPHs.remove(i)
+if not na(bPL)
+    bLastPL := bPL
+    bPLtaken := false
+    btcPLs.push(bPL)
+    if btcPLs.size() > 30
+        btcPLs.shift()
+if not na(bPH)
+    bLastPH := bPH
+    bPHtaken := false
+    btcPHs.push(bPH)
+    if btcPHs.size() > 30
+        btcPHs.shift()
+
+// ───────────── Take → sweep vs run → protected extreme (§1.2, §1.6) ─────────────
+var float protLow = na
+var float protHigh = na
+var string protLowTf = ""
+var string protHighTf = ""
+var int protLowT = na
+var int protHighT = na
+var string lastEvent = ""
+bool ethTookLow = false
+bool ethTookHigh = false
+bool ethTookLowExt = false
+bool ethTookHighExt = false
+bool ethLastPLHeld = not na(ethLastPL) and not ethLastPL.taken
+bool ethLastPHHeld = not na(ethLastPH) and not ethLastPH.taken
+
+for L in lv
+    if not L.taken
+        bool hit = L.isHigh ? high >= L.price + syminfo.mintick : low <= L.price - syminfo.mintick
+        if hit
+            L.taken := true
+            L.takenT := time
+            L.state := 1
+            L.pend := 0
+            L.ext := L.isHigh ? high : low
+            if not na(L.ln)
+                L.ln.set_x2(time)
+                L.ln.set_extend(extend.none)
+            if L.isHigh
+                ethTookHigh := true
+                ethTookHighExt := ethTookHighExt or isSession(L.name)
+            else
+                ethTookLow := true
+                ethTookLowExt := ethTookLowExt or isSession(L.name)
+    if L.state == 1
+        L.pend := L.pend + 1
+        L.ext := L.isHigh ? math.max(L.ext, high) : math.min(L.ext, low)
+        bool runFvg = L.isHigh ? (newBullTrig and bullTrigBot > L.price) : (newBearTrig and bearTrigTop < L.price)
+        bool back = L.isHigh ? close < L.price : close > L.price
+        int res = runFvg ? 3 : back ? 2 : L.pend >= sweepBars ? 3 : 1
+        if res != 1
+            L.state := res
+            string tfTag = ""
+            if res == 2
+                int best = -1
+                for f in ethF
+                    if f.rank >= 1 and f.rank <= 5 and f.dir == (L.isHigh ? -1 : 1) and L.ext >= f.bot and L.ext <= f.top and f.rank > best
+                        best := f.rank
+                if best >= 0
+                    L.prot := true
+                    tfTag := tfName(best)
+                    if L.isHigh
+                        protHigh := L.ext
+                        protHighTf := tfTag
+                        protHighT := time
+                    else
+                        protLow := L.ext
+                        protLowTf := tfTag
+                        protLowT := time
+            string txt = (res == 2 ? "SWP " : "RUN ") + L.name + (isSession(L.name) ? (L.isHigh ? "H" : "L") : "") + (L.prot ? " PROT " + tfTag : "")
+            lastEvent := txt
+            if showSweeps and (isSession(L.name) or showPivSweeps or L.prot)
+                label.new(bar_index, L.ext, txt, style = L.isHigh ? label.style_label_down : label.style_label_up, size = size.tiny, color = color.new(L.prot ? color.yellow : res == 2 ? color.aqua : color.gray, 20), textcolor = color.black)
+            if logEvents
+                log.info("{0} {1} level={2} ext={3}", dStr, txt, L.price, L.ext)
+
+// Prune: retire resolved pivots after 6h, untaken pivots after eqAgeH, hard cap 250.
+if lv.size() > 0
+    for i = lv.size() - 1 to 0
+        Level L = lv.get(i)
+        int age = time - L.t
+        if not isSession(L.name) and ((L.taken and L.state >= 2 and age > 6 * 3600000) or (not L.taken and age > eqAgeH * 3600000))
+            lv.remove(i)
+while lv.size() > 250
+    lv.shift()
+
+// ───────────── SMT vs BTC (§1.7 labels only) ─────────────
+bool smtBull = (ethTookLow and not btcTookPL and not na(bLastPL) and btcL > bLastPL) or (btcTookPL and ethLastPLHeld and low > ethLastPL.price)
+bool smtBear = (ethTookHigh and not btcTookPH and not na(bLastPH) and btcH < bLastPH) or (btcTookPH and ethLastPHHeld and high < ethLastPH.price)
+bool preOpenLie = mNow >= 9 * 60 + 30 and mNow < 9 * 60 + 40
+var string lastSmt = ""
+if smtBull or smtBear
+    string s = "SMT" + (smtBull ? "+" : "-") + ((smtBull ? ethTookLowExt : ethTookHighExt) ? " ext" : " int") + (preOpenLie ? " <9:40" : "")
+    lastSmt := s + " @" + str.format_time(time, "MM-dd HH:mm", TZ)
+    if showSmt
+        label.new(bar_index, smtBull ? low : high, s, style = smtBull ? label.style_label_up : label.style_label_down, size = size.tiny, color = color.new(color.blue, preOpenLie ? 60 : 20), textcolor = color.white)
+    if logEvents
+        log.info("{0} {1}", dStr, s)
+
+// ───────────── LRL clusters and EQ draws (§1.4) ─────────────
+lrl(bool isHigh) =>
+    int best = 0
+    float bTop = na
+    float bBot = na
+    int cnt = 0
+    float cTop = na
+    float cBot = na
+    float prev = na
+    string nm = isHigh ? "PH" : "PL"
+    for L in lv
+        if L.name == nm and not L.taken and time - L.t <= lrlAge * 60000
+            bool fs = na(prev) or (isHigh ? L.price <= prev + eqTol : L.price >= prev - eqTol)
+            float nTop = na(cTop) ? L.price : math.max(cTop, L.price)
+            float nBot = na(cBot) ? L.price : math.min(cBot, L.price)
+            if fs and nTop - nBot <= clTol
+                cnt += 1
+                cTop := nTop
+                cBot := nBot
+            else
+                cnt := 1
+                cTop := L.price
+                cBot := L.price
+            prev := L.price
+            if cnt > best
+                best := cnt
+                bTop := cTop
+                bBot := cBot
+    [best, bTop, bBot]
+
+eqScore(bool isHigh) =>
+    array<float> ps = array.new<float>()
+    string nm = isHigh ? "PH" : "PL"
+    for L in lv
+        if L.name == nm and not L.taken and (isHigh ? L.price > close : L.price < close)
+            ps.push(L.price)
+    ps.sort()
+    int score = 0
+    int bestN = 0
+    int i = 0
+    int n = ps.size()
+    while i < n
+        float start = ps.get(i)
+        int j = i
+        bool perfect = false
+        while j + 1 < n and ps.get(j + 1) - start <= eqTol
+            if ps.get(j + 1) - ps.get(j) <= perfTol
+                perfect := true
+            j += 1
+        int g = j - i + 1
+        if g >= 3 or (g == 2 and perfect)
+            score += 3
+        else if g == 2
+            score += 2
+        bestN := math.max(bestN, g)
+        i := j + 1
+    [score, bestN]
+
+[lrlHiN, lrlHiTop, lrlHiBot] = lrl(true)
+[lrlLoN, lrlLoTop, lrlLoBot] = lrl(false)
+[eqHiScore, eqHiN] = eqScore(true)
+[eqLoScore, eqLoN] = eqScore(false)
+
+// ───────────── DOL scoring (§2 Read 3) ─────────────
+int dolAbove = eqHiScore + (lrlHiN >= lrlMin ? 2 + (lrlHiN >= 5 ? 1 : 0) : 0)
+int dolBelow = eqLoScore + (lrlLoN >= lrlMin ? 2 + (lrlLoN >= 5 ? 1 : 0) : 0)
+for L in lv
+    if isSession(L.name) and not L.taken
+        if L.price > close
+            dolAbove += levelPts(L.name)
+        else if L.price < close
+            dolBelow += levelPts(L.name)
+for f in ethF
+    if f.rank >= 1 and f.rank <= 5 and not f.mitigated
+        int pts = f.rank >= 3 ? 2 : 1
+        if f.bot > close and f.bot - close <= dolRadius * A
+            dolAbove += pts
+        else if f.top < close and close - f.top <= dolRadius * A
+            dolBelow += pts
+int dolSide = math.abs(dolAbove - dolBelow) < 2 or (dolAbove >= 5 and dolBelow >= 5) ? 0 : dolAbove > dolBelow ? 1 : -1
+string dolStr = dolSide == 0 ? "BOTH_WAIT" : dolSide == 1 ? "ABOVE" : "BELOW"
+
+// ───────────── Direction permission (§3) ─────────────
+int tB = -1
+int tR = -1
+float bFvgBot = na
+float rFvgTop = na
+for f in ethF
+    if f.rank >= 1 and close >= f.bot and close <= f.top
+        if f.dir == 1 and f.rank > tB
+            tB := f.rank
+            bFvgBot := f.bot
+        else if f.dir == -1 and f.rank > tR
+            tR := f.rank
+            rFvgTop := f.top
+bool defendsBelow = lrlLoN >= lrlMin and not na(bFvgBot) and lrlLoTop <= bFvgBot + eqTol and lrlLoTop >= bFvgBot - A
+bool defendsAbove = lrlHiN >= lrlMin and not na(rFvgTop) and lrlHiBot >= rFvgTop - eqTol and lrlHiBot <= rFvgTop + A
+// perm: 2 open (set by delivery tap), 1 long, -1 short, 0 no trade
+int perm = tB < 0 and tR < 0 ? 2 : tR < 0 ? 1 : tB < 0 ? -1 : tB == tR ? 0 : tR > tB ? (defendsBelow ? -1 : 0) : (defendsAbove ? 1 : 0)
+string permStr = switch
+    perm == 2 => "OPEN (delivery decides)"
+    perm == 1 => "LONG" + (tR >= 0 ? " (attack " + tfName(tB) + ")" : "")
+    perm == -1 => "SHORT" + (tB >= 0 ? " (attack " + tfName(tR) + ")" : "")
+    tB == tR => "NO_TRADE wedge " + tfName(tB)
+    => "NO_TRADE conflict"
+
+// ───────────── Unprotected-stop flags (§1.6) ─────────────
+flagsBeyond(bool below, float x, float w) =>
+    string s = ""
+    if not na(x) and not na(w) and w > 0
+        for L in lv
+            bool inW = below ? L.price < x and L.price >= x - w : L.price > x and L.price <= x + w
+            if not L.taken and inW and not str.contains(s, L.name)
+                s += L.name + " "
+        for f in ethF
+            bool inW = below ? f.top < x and f.top >= x - w : f.bot > x and f.bot <= x + w
+            if f.rank >= 1 and f.rank <= 5 and f.dir == (below ? 1 : -1) and not f.mitigated and inW
+                s += tfName(f.rank) + "FVG "
+    s
+
+float rLong  = not na(protLow) and close > protLow ? close - protLow : na
+float rShort = not na(protHigh) and close < protHigh ? protHigh - close : na
+string flagsLong  = flagsBeyond(true, protLow, unprotR * rLong)
+string flagsShort = flagsBeyond(false, protHigh, unprotR * rShort)
+
+// ───────────── BTC validator (§1.7, provisional stop-side check) ─────────────
+bool btcTapBull = false
+bool btcTapBear = false
+for f in btcF
+    if f.tapBar >= bar_index - 1
+        if f.dir == 1
+            btcTapBull := true
+        else
+            btcTapBear := true
+float bLegLo = ta.lowest(btcL, btcLegBars)
+float bLegHi = ta.highest(btcH, btcLegBars)
+float bWin = unprotR * btcAtr
+bool btcFlagLong = false
+bool btcFlagShort = false
+for p in btcPLs
+    if p < bLegLo and p >= bLegLo - bWin
+        btcFlagLong := true
+for p in btcPHs
+    if p > bLegHi and p <= bLegHi + bWin
+        btcFlagShort := true
+for f in btcF
+    if f.rank >= 1 and not f.mitigated
+        if f.dir == 1 and f.top < bLegLo and f.top >= bLegLo - bWin
+            btcFlagLong := true
+        if f.dir == -1 and f.bot > bLegHi and f.bot <= bLegHi + bWin
+            btcFlagShort := true
+bool btcLongOK  = btcTapBull and not btcFlagLong
+bool btcShortOK = btcTapBear and not btcFlagShort
+
+// ───────────── Data-window outputs (for the Phase 2 engine and MCP reads) ─────────────
+plot(perm, "perm (2 open,1 long,-1 short,0 none)", display = display.data_window)
+plot(dolSide, "dol side (1 above,-1 below,0 wait)", display = display.data_window)
+plot(dolAbove, "dol score above", display = display.data_window)
+plot(dolBelow, "dol score below", display = display.data_window)
+plot(lrlHiN, "LRL above n", display = display.data_window)
+plot(lrlLoN, "LRL below n", display = display.data_window)
+plot(btcLongOK ? 1 : 0, "BTC long ok", display = display.data_window)
+plot(btcShortOK ? 1 : 0, "BTC short ok", display = display.data_window)
+plot(protLow, "protected low", color = color.new(color.yellow, 0), style = plot.style_circles, linewidth = 1, display = display.data_window)
+plot(protHigh, "protected high", color = color.new(color.yellow, 0), style = plot.style_circles, linewidth = 1, display = display.data_window)
+plot(A, "ATR5 (09:25 lock)", display = display.data_window)
+
+// ───────────── State table ─────────────
+var table tb = table.new(position.top_right, 2, 16, bgcolor = color.new(color.black, 15), border_width = 1, border_color = color.new(color.gray, 70))
+levelStr(string name) =>
+    string s = ""
+    for L in lv
+        if L.name == name
+            string st = L.state == 0 ? "open" : L.state == 1 ? "pend" : L.state == 2 ? (L.prot ? "SWP*" : "SWP") : "RUN"
+            s += (L.isHigh ? "H " : "L ") + str.tostring(L.price, format.mintick) + " " + st + "  "
+    s == "" ? "–" : s
+row(int r, string k, string v) =>
+    tb.cell(0, r, k, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    tb.cell(1, r, v, text_color = color.white, text_size = size.small, text_halign = text.align_left)
+if showTable and barstate.islast
+    row(0, "DTE detectors", str.format_time(time, "yyyy-MM-dd HH:mm", TZ) + " ET")
+    row(1, "ATR5 (09:25)", str.tostring(A, format.mintick) + (na(atr5Lock) ? " live" : ""))
+    row(2, "Permission", permStr + "  B=" + (tB >= 0 ? tfName(tB) : "–") + " R=" + (tR >= 0 ? tfName(tR) : "–"))
+    row(3, "DOL", dolStr + "  above " + str.tostring(dolAbove) + " / below " + str.tostring(dolBelow))
+    row(4, "LRL above", str.tostring(lrlHiN) + (lrlHiN >= lrlMin ? "  [" + str.tostring(lrlHiBot, format.mintick) + "–" + str.tostring(lrlHiTop, format.mintick) + "]" : ""))
+    row(5, "LRL below", str.tostring(lrlLoN) + (lrlLoN >= lrlMin ? "  [" + str.tostring(lrlLoBot, format.mintick) + "–" + str.tostring(lrlLoTop, format.mintick) + "]" : ""))
+    row(6, "EQH / EQL", "score " + str.tostring(eqHiScore) + " (max " + str.tostring(eqHiN) + ") / " + str.tostring(eqLoScore) + " (max " + str.tostring(eqLoN) + ")")
+    row(7, "Protected low", na(protLow) ? "–" : str.tostring(protLow, format.mintick) + " " + protLowTf + " @" + str.format_time(protLowT, "MM-dd HH:mm", TZ) + "  flags: " + (flagsLong == "" ? "none" : flagsLong))
+    row(8, "Protected high", na(protHigh) ? "–" : str.tostring(protHigh, format.mintick) + " " + protHighTf + " @" + str.format_time(protHighT, "MM-dd HH:mm", TZ) + "  flags: " + (flagsShort == "" ? "none" : flagsShort))
+    row(9, "BTC validator", "long " + (btcLongOK ? "OK" : "no") + (btcTapBull ? "" : " (no tap)") + (btcFlagLong ? " (flag)" : "") + " / short " + (btcShortOK ? "OK" : "no") + (btcTapBear ? "" : " (no tap)") + (btcFlagShort ? " (flag)" : ""))
+    row(10, "Last SMT", lastSmt == "" ? "–" : lastSmt)
+    row(11, "Last sweep/run", lastEvent == "" ? "–" : lastEvent)
+    row(12, "Asia / London", levelStr("ASIA") + "| " + levelStr("LDN"))
+    row(13, "8AM CR / PD", levelStr("CR") + "| " + levelStr("PD") + " (" + pdMode + ")")
+    row(14, "Data / 9:30", levelStr("DATA") + "| " + levelStr("W930"))
+    row(15, "Tracked", "ETH FVGs " + str.tostring(ethF.size()) + "  BTC FVGs " + str.tostring(btcF.size()) + "  levels " + str.tostring(lv.size()))
+
+// ───────────── Speed-test marker trade (consumes every detector so nothing is optimized away) ─────────────
+bool touch = perm != 99 and dolSide != 99 and lrlHiN >= 0 and lrlLoN >= 0 and eqHiScore >= 0 and (btcLongOK or not btcLongOK) and str.length(flagsLong) >= 0
+if mNow == 9 * 60 + 35 and touch
+    strategy.entry("mark", strategy.long)
+if mNow == 9 * 60 + 40
+    strategy.close("mark")

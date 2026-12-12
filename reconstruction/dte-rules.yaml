@@ -1,0 +1,215 @@
+# DTE Method — machine-readable rule spec (v1.0, frozen for testing)
+# Source of truth for prose: 02-DTE-PAPER-PLAYBOOK.md ; evidence: 01-DTE-RECONSTRUCTION.md
+# provenance: I = instructor rule (cited S##), OP = operationalization of an unquantified instructor concept
+# Change parameters ONLY between pre-registered runs; record run_id + diff.
+
+meta:
+  version: "1.0"
+  status: frozen
+  research_only: true
+  timezone: America/New_York
+  chart_symbol: "CME_MINI:NQ1!"
+  validator_symbol: "CME_MINI:ES1!"
+  paper_instrument: MNQ
+  point_value_usd: { NQ: 20.0, MNQ: 2.0, ES: 50.0, MES: 5.0 }
+  tick_size_pts: 0.25
+
+sessions:                                   # I: S55, S62, S69
+  prep: ["09:15", "09:29"]
+  entry_earliest: "09:31:00"                # never the 09:30 1m bar (I: S67, S69)
+  primary_entry_end: "10:10:00"
+  extension_cohort_end: "11:00:00"          # cohort EXT (I: S31, S38)
+  hard_flat: "11:00:00"
+  models:
+    M1_judas:         { entry: ["09:31", "09:45"] }
+    M2_failed_judas:  { entry: ["09:31", "09:50"] }
+    M3_continuation:  { entry: ["09:35", "10:10"] }   # no first-5-min (I: S37, S38)
+    M4_macro_reversal: { setup: ["09:50", "10:10"], entry_late_allowed_until: "10:15", tag: late_macro }
+  optional_cohorts:
+    ASIA_judas: { entry: ["20:01", "20:30"], enabled_after_ny_trades: 30 }  # I: S55, S66
+  skip_tags: [exchange_holiday, half_day, scheduled_presidential_speech]
+  include_tags: [news_day]
+
+levels:                                      # I: S49, S62, S65
+  asia:   ["20:00", "00:00"]
+  london: ["02:00", "05:00"]
+  eight_am_cr: ["08:00", "08:59"]            # I: S42, S44
+  pdh_pdl: { definition: prior_rth, rth: ["09:30", "16:00"], variant: prior_full_session }  # OP (ambiguous in source)
+  data_candle: { tf: 1m, at: release_time }  # I: S17, S30
+  nine_thirty_wick: { tf: 1m, bar: "09:30" } # I: S21, S29
+  nwog: { use_days: [Mon] }                   # I: S41
+  htf_fvg_scan_radius_atr5: 2.0               # OP
+
+fvg:                                          # I: S62 (definition); OP thresholds
+  bullish: "low[i] > high[i-2]"
+  bearish: "high[i] < low[i-2]"
+  min_size:
+    htf_ge_15m_atr_frac: 0.10                 # OP, sweep [0.05, 0.10, 0.20]
+    trigger_le_5m_pts: 1.0                    # OP
+    trigger_le_5m_median_range_frac: 0.25     # OP, sweep [0.15, 0.25, 0.40]
+  mitigated: "any later wick touches proximal edge"          # OP
+  inverted: "body close beyond distal edge on FVG's own TF"  # I: S62 (wicks don't count)
+
+structure:
+  pivot_k: 2                                  # OP, sweep [1,2,3], on 1m
+  sweep_vs_run:
+    close_back_within_bars: 3                 # OP of I: S62
+    no_new_same_dir_fvg_beyond: true
+  cisd_role: booster_only                     # C20
+
+liquidity:                                    # I: S48, S55, S59 ; OP thresholds
+  atr_ref: ATR14_5m_at_0925
+  eq_tol: { min_pts: 3.0, atr_frac: 0.10 }
+  perfect_eq_tol: { min_pts: 1.5, atr_frac: 0.05 }
+  lrl:
+    min_touches: 3                            # I: S48, S59, S66 (non-negotiable)
+    high_tier_touches: 5                      # I: S58 (4-5 best)
+    failure_swing_tolerance: eq_tol
+    cluster_tol_atr_frac: 1.0                 # OP, sweep [0.6, 1.0, 1.5]
+    max_age_minutes: 120                      # OP
+    tfs: [30s, 1m, 5m]
+    must_be_untapped: true
+    location: between_entry_and_DOL_or_is_DOL
+  dol_scoring:                                # OP of I: "count the draws" S62, S65
+    triple_or_perfect_eq: 3
+    relative_eq: 2
+    asia_london_hl: 2
+    eight_am_extreme: 2
+    pdh_pdl: 2
+    data_hl: 2
+    lrl_cluster: 2
+    lrl_cluster_5plus_bonus: 1
+    untapped_1h_4h_fvg: 2
+    untapped_15m_30m_fvg: 1
+    nine_thirty_wick: 1
+    nwog_monday: 2
+    protected_or_taken: 0
+    both_wait_if_abs_diff_lt: 2
+    both_wait_if_each_ge: 5
+
+delivery:                                     # I: S50, S53, S66
+  tfs_reversal_judas: [4h, 1h, 30m, 15m]
+  tfs_continuation: [4h, 1h, 30m, 15m, 5m]
+  prefer_highest_tf: true                     # I: S52, S66
+  judas_requires_unmitigated_at: "09:25"      # I: S43
+  sponsored_waives_sweep: true                # I: S50, S53
+  alt_delivery_cohort: D_ALT                  # external HTF sweep / NWOG (I: S26, S29) — tested separately (C1, H3)
+  smt_is_delivery: false                      # Era-4 canon (C2)
+
+direction_permission:                         # I: S23, S33, S53, S57, S61, S63
+  never_long_inside_bearish_fvg: true
+  never_short_inside_bullish_fvg: true
+  same_tf_opposite_containing: NO_TRADE
+  higher_tf_attacks_lower_defends_lrl: allow_higher_tf_direction
+  conflict_otherwise: NO_TRADE
+  condition_flip: "body close through containing FVG on its TF"
+  counter_htf_rebalance: { allowed: true, requires: [protected_stop, lrl_target, untapped_opposing_fvg_target], tag: counter_htf }
+
+manipulation:
+  sweep_required_inside_delivery: true        # I: S46, S50
+  sweep_substitutes: [sponsored_fvg, es_swept_nq_held]  # I: S05, S19, S50
+  must_take_not_add:                          # I: S47, S56
+    dominant_pool_radius_atr5: 1.0            # OP
+  true_accumulation_for: [M1_judas]           # I: S56, S58
+  accumulation_box_max_atr5: 1.5              # OP
+
+stop_side:
+  protected_extreme_required: true            # I: S59, S62
+  unprotected_flag_window_R: 0.5              # OP of I: S42, S44, S45, S67
+  unprotected_flags: [unswept_session_level, unswept_8am_level, unswept_pd_level, data_hl, untapped_eq, lrl_cluster, untapped_same_dir_fvg_ge_15m]
+
+es_validation:                                # I: S54, S55
+  required: true
+  es_in_same_dir_fvg_tfs: [5m, 15m, 30m, 1h, 2h, 4h]
+  time_window_minutes: 5
+  es_fvg_not_inverted: true
+  es_no_unprotected_flags: true
+  es_distance_scaling: "nq_stop_pts * ATR5_ES / ATR5_NQ"
+  smt:
+    labels: [none, internal, external]
+    ignore_for_grade_before: "09:40"          # I: S62 "the open lies"
+    standalone_allowed: false
+
+execution:                                    # I: S43, S53, S66 ; OP thresholds
+  trigger: v_shape_ifvg
+  tf_scan_order: [5m, 3m, 2m, 1m, 30s, 15s]
+  tf_rule_default: highest_tf_in_leg          # I: S30, S31
+  tf_rule_judas: fastest_valid_min_30s        # I: S53, S56 ; 15s only if 30s none
+  first_formed_fvg_of_collection: true        # C5
+  v_max_bars: 6                                # I: S43, S53 (sweep [3, 6])
+  v_tight_bars: 3
+  auto_skip_bars: 10                           # I: S25
+  displacement:                                # OP of I: S53
+    body_to_range_min: 0.60
+    range_vs_median20_min: 1.2
+  entry: market_on_close
+  front_run: { cohort: FR, requires: [protected_stop, agreed_upon_dol_before_1R, momentum_close_beyond_proximal_next_lower_tf] }  # I: S64
+
+risk:
+  max_stop: { pts: 40.0, atr5_frac: 1.5, rule: min }   # OP (I: S15, S64)
+  stop_mode_default: S1_protected             # X* -/+ max(1.0pt, 0.05*ATR5)
+  stop_mode_variant: S2_momentum              # inversion candle extreme -/+ 1 tick
+  no_fallback_S1_to_S2: true
+  target_default: T_1R                        # I: S39, S69
+  target_variant: T_LRL_if_ge_1R
+  be_default: none                            # I: S69 protocol
+  be_variant: first_structure_if_ge_0_5R      # I: S59, S62
+  es_dol_exit: { log_always: true, enforce_in_variant: true }   # I: S51
+  manual_stall_close_allowed: false
+  daily:
+    stop_after_wins: 1                        # I: S68, S69
+    max_losses: 2
+    max_attempts: 3                           # OP
+    reentry_requires: [dol_intact, full_new_setup]
+  sizing:
+    formula: "floor(risk_usd / (point_value * stop_pts))"
+    notional_account_usd: 50000
+    risk_pct: 0.5
+    skip_if_contracts_lt: 1
+
+paper_fills:                                   # OP (pre-registered)
+  entry_slippage_ticks: 1
+  entry_slippage_ticks_before_0935: 2
+  stop_slippage_ticks: 1
+  stop_slippage_ticks_before_0935: 2
+  target_requires_trade_through_ticks: 1
+  same_bar_ambiguity: stop_first
+  cost_rt_per_contract_usd: 1.00              # PLACEHOLDER — replace with your broker's actual MNQ round-turn before Phase 1
+
+grading:
+  A_plus_plus: "STRICT + (external SMT after 09:40 OR sponsored delivery) + (in macro OR 0.5/OTE) + LRL>=5"
+  A_plus: STRICT
+  A: "one soft fail (loose cluster at exactly 3, ES data gap, V 4-6)"
+  B: "any hard fail (pattern trade)"
+  strict_cohort: [A_plus, A_plus_plus]
+  shadow_log: [A, B]
+
+hard_skips:
+  - long_inside_bearish_fvg_or_short_inside_bullish
+  - same_tf_opposite_fvgs_contain_price
+  - target_protected_or_es_took_target
+  - lrl_lt_3
+  - unprotected_stop_flag
+  - manipulation_adding_not_taking
+  - es_not_in_spot_to_distribute
+  - v_gt_6_or_no_displacement_or_tiny_fvg
+  - entry_on_0930_bar_or_before_0931
+  - premarket_entry
+  - aggressive_pullback_no_failure_swings
+  - htf_dol_already_reached_this_direction
+  - low_volume_chop_no_fvgs
+  - daily_limits_hit
+
+test_protocol:
+  phase0_calibration_sessions: 10
+  replication_sample: ["2026-07-20", "2026-08-31"]
+  oos_samples: [["2026-01-02", "2026-06-30"], ["2026-09-01", "2026-10-30"]]
+  min_strict_trades_for_verdict: 50
+  phase2_forward_sessions: 40
+  metrics: [N, W, L, BE, WR_ex_BE, WR_all, E_R_net, BE_rate, trades_per_week, max_consec_losses, max_dd_R, MAE_R, MFE_R, time_to_1R]
+  ci: { wr: wilson_90, expectancy: bootstrap_90 }
+  breakeven_wr_formula: "0.5 + c / (2 * (1 - b))"
+  pass: "E_R >= +0.10R AND WR_ex_BE lower90 > breakeven_wr AND |E_R_phase2 - E_R_phase1| <= 0.15R"
+  fail: "E_R <= 0 with N >= 50 OR WR_ex_BE upper90 < breakeven_wr"
+  confirmatory: [H1]
+  exploratory: [H2, H3, H4, H5, H6, H7, H8, H9, H10]

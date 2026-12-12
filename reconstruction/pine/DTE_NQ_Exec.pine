@@ -1,0 +1,361 @@
+//@version=6
+// DTE_NQ_Exec — order-enabled NQ/MNQ execution strategy (08-NQ-EXECUTION-ROUNDS.md).
+// Core trigger the instructor trades: liquidity sweep -> V-shape inversion of an opposite FVG on the
+// execution TF (1m/2m/3m/5m, independent of the chart TF), entry on the inversion close, stop beyond
+// the leg extreme, fixed R target. Context gates (HTF permission, sweep) are switchable, not mandatory.
+// Window is evaluated on the signal bar's CLOSE time, so the 09:30 1m bar (closes 09:31) is eligible.
+// Chart: CME_MINI:MNQ1! (or NQ1!) 1m, exchange time. Acceptance cases: 2026-07-20 short, 2026-07-21 short.
+// Non-repaint: exec-TF signals come from request.security(lookahead_off) and are only accepted on the
+// chart bar whose time_close equals the exec-TF bar's time_close. HTF permission uses expr[1] + lookahead_on.
+strategy("DTE_NQ_Exec", overlay = true, initial_capital = 50000, currency = currency.USD,
+    default_qty_type = strategy.fixed, default_qty_value = 1,
+    commission_type = strategy.commission.cash_per_contract, commission_value = 0.62,
+    slippage = 1, process_orders_on_close = true, pyramiding = 0, margin_long = 0, margin_short = 0,
+    max_labels_count = 500, max_bars_back = 600)
+
+const string TZ = "America/New_York"
+
+// ───────────── Inputs ─────────────
+string G_TF = "Execution"
+string tfMode   = input.string("Auto 1-2-3-5", "Execution TF", options = ["Auto 1-2-3-5", "1", "2", "3", "5"], group = G_TF,
+     tooltip = "Auto = highest TF whose bar closes on this chart bar with a valid trigger (highest-TF-in-leg).")
+int   vMax      = input.int(6, "V-shape max bars (FVG -> inversion)", minval = 1, maxval = 12, group = G_TF)
+float minGap    = input.float(1.0, "Min trigger FVG size (pts)", minval = 0, step = 0.25, group = G_TF)
+bool  needDisp  = input.bool(false, "Require displacement (body/range)", group = G_TF)
+float dispBody  = input.float(0.6, "Displacement body/range", minval = 0, maxval = 1, step = 0.05, group = G_TF)
+
+string G_CTX = "Context gates"
+bool  needSweep = input.bool(true, "Leg must sweep a prior swing", group = G_CTX)
+int   sweepLb   = input.int(30, "Prior-swing lookback (exec bars)", minval = 5, maxval = 300, group = G_CTX)
+string htfMode  = input.string("Off", "HTF permission", options = ["Off", "No trade inside opposing 1h/4h FVG", "Trade only with 1h/4h FVG context"], group = G_CTX)
+string dirMode  = input.string("Both", "Direction", options = ["Both", "Long only", "Short only"], group = G_CTX)
+
+string G_SES = "Session (ET, by bar close)"
+int  winStart   = input.int(931, "First entry (HHMM close)", group = G_SES)
+int  winEnd     = input.int(1010, "Last entry (HHMM close)", group = G_SES)
+int  flatAt     = input.int(1100, "Flat at (HHMM)", group = G_SES)
+
+string G_RISK = "Risk"
+float rr        = input.float(1.0, "Target (R)", minval = 0.25, step = 0.25, group = G_RISK)
+float stopBuf   = input.float(1.0, "Stop buffer beyond leg extreme (pts)", minval = 0, step = 0.25, group = G_RISK)
+float minStop   = input.float(8.0, "Min stop (pts)", minval = 0, step = 0.5, group = G_RISK)
+float maxStop   = input.float(120.0, "Max stop (pts)", minval = 1, step = 1, group = G_RISK)
+float riskUsd   = input.float(250, "Risk per trade (USD)", minval = 1, group = G_RISK)
+int   maxWins   = input.int(1, "Stop after N wins/day", minval = 1, group = G_RISK)
+int   maxLosses = input.int(2, "Stop after N losses/day", minval = 1, group = G_RISK)
+int   maxTries  = input.int(3, "Max attempts/day", minval = 1, group = G_RISK)
+
+string G_OUT = "Output"
+bool showTable  = input.bool(true, "R ledger table", group = G_OUT)
+
+// ───────────── Exec-TF trigger (runs inside request.security on that TF) ─────────────
+// Short: a bullish FVG completed k bars ago (low[k] > high[k+2]) gets its first body close below its
+// bottom (high[k+2]) on this bar, k <= vMax. The oldest qualifying FVG wins (first-formed of the collection).
+// Leg extreme = highest high from the FVG's first candle to now. Long is the mirror.
+f_trigger(int vmax, float gapMin, int lb, bool sweepReq, bool dispReq, float dispMin) =>
+    bool  sOk = false
+    float sX  = na
+    float sEdge = na
+    int   sK = na
+    float sGap = na
+    bool  lOk = false
+    float lX  = na
+    float lEdge = na
+    int   lK = na
+    float lGap = na
+    float rng  = high - low
+    bool  dispS = not dispReq or (rng > 0 and (open - close) / rng >= dispMin)
+    bool  dispL = not dispReq or (rng > 0 and (close - open) / rng >= dispMin)
+    for k = vmax to 1
+        // bullish FVG -> short trigger
+        if not sOk and dispS and low[k] > high[k + 2] and low[k] - high[k + 2] >= gapMin and close < high[k + 2]
+            float bot = high[k + 2]
+            bool first = true
+            if k > 1
+                for j = 1 to k - 1
+                    if close[j] < bot
+                        first := false
+            if first
+                float x = high
+                for j = 1 to k + 2
+                    x := math.max(x, high[j])
+                float prior = high[k + 3]
+                for j = k + 4 to k + 2 + lb
+                    prior := math.max(prior, high[j])
+                if not sweepReq or x > prior
+                    sOk := true
+                    sX := x
+                    sEdge := bot
+                    sK := k
+                    sGap := low[k] - high[k + 2]
+        // bearish FVG -> long trigger
+        if not lOk and dispL and high[k] < low[k + 2] and low[k + 2] - high[k] >= gapMin and close > low[k + 2]
+            float top = low[k + 2]
+            bool first = true
+            if k > 1
+                for j = 1 to k - 1
+                    if close[j] > top
+                        first := false
+            if first
+                float x = low
+                for j = 1 to k + 2
+                    x := math.min(x, low[j])
+                float prior = low[k + 3]
+                for j = k + 4 to k + 2 + lb
+                    prior := math.min(prior, low[j])
+                if not sweepReq or x < prior
+                    lOk := true
+                    lX := x
+                    lEdge := top
+                    lK := k
+                    lGap := low[k + 2] - high[k]
+    [sOk, sX, sK, sGap, lOk, lX, lK, lGap, rng > 0 ? math.abs(close - open) / rng : 0.0, time_close]
+
+[s1, sx1, sk1, sg1, l1, lx1, lk1, lg1, bd1, tc1] = request.security(syminfo.tickerid, "1", f_trigger(vMax, minGap, sweepLb, needSweep, needDisp, dispBody))
+[s2, sx2, sk2, sg2, l2, lx2, lk2, lg2, bd2, tc2] = request.security(syminfo.tickerid, "2", f_trigger(vMax, minGap, sweepLb, needSweep, needDisp, dispBody))
+[s3, sx3, sk3, sg3, l3, lx3, lk3, lg3, bd3, tc3] = request.security(syminfo.tickerid, "3", f_trigger(vMax, minGap, sweepLb, needSweep, needDisp, dispBody))
+[s5, sx5, sk5, sg5, l5, lx5, lk5, lg5, bd5, tc5] = request.security(syminfo.tickerid, "5", f_trigger(vMax, minGap, sweepLb, needSweep, needDisp, dispBody))
+
+bool c1 = tc1 == time_close
+bool c2 = tc2 == time_close
+bool c3 = tc3 == time_close
+bool c5 = tc5 == time_close
+bool use1 = tfMode == "Auto 1-2-3-5" or tfMode == "1"
+bool use2 = tfMode == "Auto 1-2-3-5" or tfMode == "2"
+bool use3 = tfMode == "Auto 1-2-3-5" or tfMode == "3"
+bool use5 = tfMode == "Auto 1-2-3-5" or tfMode == "5"
+
+// Highest TF wins when several close together.
+bool  sigS = false, float stopS = na, string tfS = "", int kS = na, float gS = na, float bS = na
+bool  sigL = false, float stopL = na, string tfL = "", int kL = na, float gL = na, float bL = na
+if use1 and c1 and s1
+    sigS := true, stopS := sx1 + stopBuf, tfS := "1m", kS := sk1, gS := sg1, bS := bd1
+if use2 and c2 and s2
+    sigS := true, stopS := sx2 + stopBuf, tfS := "2m", kS := sk2, gS := sg2, bS := bd2
+if use3 and c3 and s3
+    sigS := true, stopS := sx3 + stopBuf, tfS := "3m", kS := sk3, gS := sg3, bS := bd3
+if use5 and c5 and s5
+    sigS := true, stopS := sx5 + stopBuf, tfS := "5m", kS := sk5, gS := sg5, bS := bd5
+if use1 and c1 and l1
+    sigL := true, stopL := lx1 - stopBuf, tfL := "1m", kL := lk1, gL := lg1, bL := bd1
+if use2 and c2 and l2
+    sigL := true, stopL := lx2 - stopBuf, tfL := "2m", kL := lk2, gL := lg2, bL := bd2
+if use3 and c3 and l3
+    sigL := true, stopL := lx3 - stopBuf, tfL := "3m", kL := lk3, gL := lg3, bL := bd3
+if use5 and c5 and l5
+    sigL := true, stopL := lx5 - stopBuf, tfL := "5m", kL := lk5, gL := lg5, bL := bd5
+
+// ───────────── HTF permission (confirmed bars only) ─────────────
+// Latest un-inverted bullish / bearish FVG on the HTF; "inside" = last confirmed close within the zone.
+f_htf() =>
+    var float bTop = na, var float bBot = na, var float rTop = na, var float rBot = na
+    if low > high[2]
+        bTop := low, bBot := high[2]
+    if high < low[2]
+        rTop := low[2], rBot := high
+    if not na(bBot) and close < bBot
+        bTop := na, bBot := na
+    if not na(rTop) and close > rTop
+        rTop := na, rBot := na
+    bool inBull = not na(bBot) and close >= bBot and close <= bTop
+    bool inBear = not na(rTop) and close >= rBot and close <= rTop
+    bool bullCtx = not na(bBot)
+    bool bearCtx = not na(rTop)
+    [inBull[1], inBear[1], bullCtx[1], bearCtx[1]]
+
+[inBull1h, inBear1h, bull1h, bear1h] = request.security(syminfo.tickerid, "60", f_htf(), lookahead = barmerge.lookahead_on)
+[inBull4h, inBear4h, bull4h, bear4h] = request.security(syminfo.tickerid, "240", f_htf(), lookahead = barmerge.lookahead_on)
+[inBull15, inBear15, bull15, bear15] = request.security(syminfo.tickerid, "15", f_htf(), lookahead = barmerge.lookahead_on)
+float atr5 = request.security(syminfo.tickerid, "5", ta.atr(14)[1], lookahead = barmerge.lookahead_on)
+f_hcode(bool ib, bool ir, bool cb, bool cr) =>
+    (ib and ir ? "X" : ib ? "B" : ir ? "R" : "-") + str.tostring((cb ? 1 : 0) + (cr ? 2 : 0))
+string htfCode = f_hcode(inBull15, inBear15, bull15, bear15) + f_hcode(inBull1h, inBear1h, bull1h, bear1h) + f_hcode(inBull4h, inBear4h, bull4h, bear4h)
+
+// ───────────── HTF delivery FVGs (unmitigated, frozen at 09:25) ─────────────
+// Nearest unmitigated bearish FVG above and bullish FVG below the last confirmed HTF close.
+// Mitigated = any later wick into the proximal edge. Returned from the last confirmed HTF bar.
+f_unmit() =>
+    var array<float> rb = array.new<float>()   // bearish: bottom (proximal)
+    var array<float> rt = array.new<float>()   // bearish: top
+    var array<float> bt = array.new<float>()   // bullish: top (proximal)
+    var array<float> bb = array.new<float>()   // bullish: bottom
+    if rb.size() > 0
+        for i = rb.size() - 1 to 0
+            if high >= rb.get(i)
+                rb.remove(i), rt.remove(i)
+    if bt.size() > 0
+        for i = bt.size() - 1 to 0
+            if low <= bt.get(i)
+                bt.remove(i), bb.remove(i)
+    if high < low[2]
+        rb.push(high), rt.push(low[2])
+    if low > high[2]
+        bt.push(low), bb.push(high[2])
+    while rb.size() > 40
+        rb.shift(), rt.shift()
+    while bt.size() > 40
+        bt.shift(), bb.shift()
+    float nrb = na, float nrt = na, float nbt = na, float nbb = na
+    for i = 0 to rb.size() - 1
+        if rb.size() > 0 and (na(nrb) or rb.get(i) < nrb)
+            nrb := rb.get(i), nrt := rt.get(i)
+    for i = 0 to bt.size() - 1
+        if bt.size() > 0 and (na(nbt) or bt.get(i) > nbt)
+            nbt := bt.get(i), nbb := bb.get(i)
+    [nrb[1], nrt[1], nbt[1], nbb[1]]
+
+[rb15, rt15, bt15, bb15] = request.security(syminfo.tickerid, "15", f_unmit(), lookahead = barmerge.lookahead_on)
+[rb60, rt60, bt60, bb60] = request.security(syminfo.tickerid, "60", f_unmit(), lookahead = barmerge.lookahead_on)
+[rb240, rt240, bt240, bb240] = request.security(syminfo.tickerid, "240", f_unmit(), lookahead = barmerge.lookahead_on)
+var float zrb15 = na, var float zrt15 = na, var float zbt15 = na, var float zbb15 = na
+var float zrb60 = na, var float zrt60 = na, var float zbt60 = na, var float zbb60 = na
+var float zrb240 = na, var float zrt240 = na, var float zbt240 = na, var float zbb240 = na
+if hour(time, TZ) * 100 + minute(time, TZ) == 925
+    zrb15 := rb15, zrt15 := rt15, zbt15 := bt15, zbb15 := bb15
+    zrb60 := rb60, zrt60 := rt60, zbt60 := bt60, zbb60 := bb60
+    zrb240 := rb240, zrt240 := rt240, zbt240 := bt240, zbb240 := bb240
+// Delivery code: which frozen HTF FVG the leg extreme reached (q=15m, h=1h, f=4h).
+f_deliv(bool isShort, float x) =>
+    string out = ""
+    if isShort
+        out += not na(zrb15) and x >= zrb15 ? "q" : ""
+        out += not na(zrb60) and x >= zrb60 ? "h" : ""
+        out += not na(zrb240) and x >= zrb240 ? "f" : ""
+    else
+        out += not na(zbt15) and x <= zbt15 ? "q" : ""
+        out += not na(zbt60) and x <= zbt60 ? "h" : ""
+        out += not na(zbt240) and x <= zbt240 ? "f" : ""
+    out == "" ? "-" : out
+
+// ───────────── Session levels (ET) ─────────────
+int hm = hour(time, TZ) * 100 + minute(time, TZ)
+var float onH = na, var float onL = na, var float onHc = na, var float onLc = na
+var float h8H = na, var float h8L = na
+var float rthH = na, var float rthL = na, var float pdH = na, var float pdL = na
+var float rthOpen = na, var float midOpen = na, var float pdClose = na, var float lastRthClose = na
+if hm == 1800
+    onH := high, onL := low
+else if hm >= 1800 or hm < 930
+    onH := math.max(nz(onH, high), high), onL := math.min(nz(onL, low), low)
+if hm == 929
+    onHc := onH, onLc := onL
+if hm == 800
+    h8H := high, h8L := low
+else if hm > 800 and hm < 900
+    h8H := math.max(h8H, high), h8L := math.min(h8L, low)
+if hm == 930
+    pdH := rthH, pdL := rthL, pdClose := lastRthClose
+    rthH := high, rthL := low, rthOpen := open
+else if hm > 930 and hm < 1600
+    rthH := math.max(rthH, high), rthL := math.min(rthL, low)
+if hm >= 930 and hm < 1600
+    lastRthClose := close
+if hm == 0
+    midOpen := open
+// Current price inside the HTF zone is re-checked on the chart bar is not possible without levels; use confirmed state.
+bool shortBlocked = htfMode == "No trade inside opposing 1h/4h FVG" ? (inBull1h or inBull4h) :
+     htfMode == "Trade only with 1h/4h FVG context" ? not (bear1h or bear4h) or (inBull1h or inBull4h) : false
+bool longBlocked = htfMode == "No trade inside opposing 1h/4h FVG" ? (inBear1h or inBear4h) :
+     htfMode == "Trade only with 1h/4h FVG context" ? not (bull1h or bull4h) or (inBear1h or inBear4h) : false
+
+// ───────────── Session / daily limits ─────────────
+int hhmmClose = hour(time_close, TZ) * 100 + minute(time_close, TZ)
+int hhmmOpen  = hour(time, TZ) * 100 + minute(time, TZ)
+bool inWindow = hhmmClose >= winStart and hhmmClose <= winEnd and dayofweek(time, TZ) != dayofweek.saturday and dayofweek(time, TZ) != dayofweek.sunday
+bool newDay = ta.change(dayofmonth(time, TZ)) != 0
+
+var int dWins = 0, var int dLosses = 0, var int dTries = 0
+if newDay
+    dWins := 0, dLosses := 0, dTries := 0
+
+var int lastClosed = 0
+var float cumR = 0.0, var int nW = 0, var int nL = 0, var int nT = 0
+var float tradeRisk = na
+if strategy.closedtrades > lastClosed
+    for i = lastClosed to strategy.closedtrades - 1
+        float pnlPts = (strategy.closedtrades.exit_price(i) - strategy.closedtrades.entry_price(i)) * (strategy.closedtrades.size(i) > 0 ? 1 : -1)
+        float r = na(tradeRisk) or tradeRisk == 0 ? 0.0 : pnlPts / tradeRisk
+        cumR += r
+        nT += 1
+        if strategy.closedtrades.profit(i) > 0
+            nW += 1, dWins += 1
+        else
+            nL += 1, dLosses += 1
+    lastClosed := strategy.closedtrades
+
+bool limitsOk = dWins < maxWins and dLosses < maxLosses and dTries < maxTries
+bool flat = strategy.position_size == 0
+
+// ───────────── Orders ─────────────
+// Feature tags on every entry (parsed from the Strategy report for round analysis).
+f_lvls(bool isShort, float x, float c) =>
+    string out = ""
+    if isShort
+        if not na(onHc) and hm >= 930 and x >= onHc and c < onHc
+            out += "O"
+        if not na(h8H) and x >= h8H and c < h8H
+            out += "8"
+        if not na(pdH) and x >= pdH and c < pdH
+            out += "P"
+    else
+        if not na(onLc) and hm >= 930 and x <= onLc and c > onLc
+            out += "O"
+        if not na(h8L) and x <= h8L and c > h8L
+            out += "8"
+        if not na(pdL) and x <= pdL and c > pdL
+            out += "P"
+    out == "" ? "-" : out
+// Nearest untapped (since 09:30) overnight / 8 AM / prior-day level on the target side, in R. -1 = none.
+f_dol(bool isShort, float risk) =>
+    float best = na
+    if isShort
+        for lvl in array.from(onLc, h8L, pdL)
+            if not na(lvl) and lvl < close and rthL > lvl
+                best := na(best) ? lvl : math.max(best, lvl)
+        na(best) ? -1.0 : (close - best) / risk
+    else
+        for lvl in array.from(onHc, h8H, pdH)
+            if not na(lvl) and lvl > close and rthH < lvl
+                best := na(best) ? lvl : math.min(best, lvl)
+        na(best) ? -1.0 : (best - close) / risk
+f_feat(string d, string tf, float risk, int k, float g, float b, string lv) =>
+    str.format("{0}|{1}|r{2}|k{3}|g{4}|b{5}|a{6}|o{7}|m{8}|p{9}|h{10}|l{11}", d, tf,
+         str.tostring(risk, "#.##"), k, str.tostring(g, "#.##"), str.tostring(b, "#.##"),
+         str.tostring(risk / atr5, "#.##"), str.tostring((close - rthOpen) / atr5, "#.##"),
+         str.tostring((close - midOpen) / atr5, "#.##"), str.tostring((close - pdClose) / atr5, "#.##"), htfCode, lv) + "|v" + f_deliv(d == "S", d == "S" ? close + risk - stopBuf : close - risk + stopBuf) + "|d" + str.tostring(f_dol(d == "S", risk), "#.##")
+float riskS = stopS - close
+float riskL = close - stopL
+bool okS = sigS and dirMode != "Long only" and not shortBlocked and riskS >= minStop and riskS <= maxStop
+bool okL = sigL and dirMode != "Short only" and not longBlocked and riskL >= minStop and riskL <= maxStop
+if okS and okL
+    okL := false   // conflicting signals on one bar: take neither direction twice; prefer none
+    okS := false
+
+if inWindow and flat and limitsOk
+    if okS
+        int q = math.max(1, math.floor(riskUsd / (riskS * syminfo.pointvalue)))
+        tradeRisk := riskS
+        dTries += 1
+        strategy.entry("S", strategy.short, qty = q, comment = f_feat("S", tfS, riskS, kS, gS, bS, f_lvls(true, stopS - stopBuf, close)))
+        strategy.exit("Sx", "S", stop = stopS, limit = close - rr * riskS, comment_loss = "stop", comment_profit = str.tostring(rr) + "R")
+        label.new(bar_index, high, "S " + tfS + "\nstop " + str.tostring(stopS, format.mintick) + "\nR " + str.tostring(riskS, "#.##"), style = label.style_label_down, color = color.new(color.red, 20), textcolor = color.white, size = size.tiny)
+    else if okL
+        int q = math.max(1, math.floor(riskUsd / (riskL * syminfo.pointvalue)))
+        tradeRisk := riskL
+        dTries += 1
+        strategy.entry("L", strategy.long, qty = q, comment = f_feat("L", tfL, riskL, kL, gL, bL, f_lvls(false, stopL + stopBuf, close)))
+        strategy.exit("Lx", "L", stop = stopL, limit = close + rr * riskL, comment_loss = "stop", comment_profit = str.tostring(rr) + "R")
+        label.new(bar_index, low, "L " + tfL + "\nstop " + str.tostring(stopL, format.mintick) + "\nR " + str.tostring(riskL, "#.##"), style = label.style_label_up, color = color.new(color.green, 20), textcolor = color.white, size = size.tiny)
+
+if not flat and hhmmOpen >= flatAt - 1 and hhmmOpen < 1600
+    strategy.close_all(comment = "time " + str.tostring(flatAt))
+
+// ───────────── Ledger ─────────────
+var table tb = table.new(position.top_right, 2, 6, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTable and barstate.islast
+    table.cell(tb, 0, 0, "Trades", text_color = color.white), table.cell(tb, 1, 0, str.tostring(nT), text_color = color.white)
+    table.cell(tb, 0, 1, "Wins", text_color = color.white), table.cell(tb, 1, 1, str.tostring(nW), text_color = color.white)
+    table.cell(tb, 0, 2, "Losses", text_color = color.white), table.cell(tb, 1, 2, str.tostring(nL), text_color = color.white)
+    table.cell(tb, 0, 3, "Win rate", text_color = color.white), table.cell(tb, 1, 3, nT > 0 ? str.tostring(100.0 * nW / nT, "#.#") + "%" : "-", text_color = color.white)
+    table.cell(tb, 0, 4, "Sum R (gross)", text_color = color.white), table.cell(tb, 1, 4, str.tostring(cumR, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 5, "Exp R/trade", text_color = color.white), table.cell(tb, 1, 5, nT > 0 ? str.tostring(cumR / nT, "#.###") : "-", text_color = color.white)
